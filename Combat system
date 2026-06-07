@@ -1,0 +1,419 @@
+local Combat = {}
+Combat.__index = Combat
+
+local Players  = game:GetService("Players")
+local Modules  = game.ServerScriptService.Modules
+
+local PostureModule    = require(Modules.PostureModule)
+local GuardBreakModule = require(Modules.GuardBreakModule)
+local KnockbackModule  = require(Modules.KnockbackModule)
+
+local Remotes        = game:GetService("ReplicatedStorage"):WaitForChild("Remotes")
+local EnemyHitRemote   = Remotes:WaitForChild("EnemyHitRemote")
+local HitSoundRemote   = Remotes:WaitForChild("HitSoundRemote")
+
+local HITBOX_SIZE = Vector3.new(5, 5, 4)
+
+-- Walks up the parent chain to find the first Model that owns a Humanoid.
+-- Returns (humanoid, characterModel) or (nil, nil).
+local function getHumanoidFromPart(part: BasePart)
+	local current = part
+	while current and current ~= workspace do
+		if current:IsA("Model") then
+			local humanoid = current:FindFirstChildOfClass("Humanoid")
+			if humanoid then
+				return humanoid, current
+			end
+		end
+		current = current.Parent
+	end
+	return nil, nil
+end
+
+-- Returns true if the HitCD entry for this character has expired (or never existed).
+-- Uses timestamps so no task.delay cleanup race can block a valid hit.
+local function hitCDExpired(hitCD: {}, character: Model, duration: number): boolean
+	local t = hitCD[character]
+	if t == nil then return true end
+	return (os.clock() - t) >= duration
+end
+
+function Combat.new(player: Player)
+	local self = setmetatable({}, Combat)
+	self.player = player
+	self.combo  = 0
+	self.busy   = false
+	self.lastAttackTime = 0
+	self.HitCD  = {}
+
+	-- HitboxDelay: time after attack event before the hitbox spawns.
+	-- HitboxDuration: how long the hitbox stays active (kept short for precision).
+	-- HitCD_Duration: how long a specific enemy is immune after being hit once.
+	--   MUST be > HitboxDuration so a single attack can never hit the same target twice.
+	self.HitboxDelay    = 0.30
+	self.HitboxDuration = 0.20  -- slightly longer window to guarantee the hitbox scan finds targets
+	self.HitCD_Duration = 0.40  -- must be > HitboxDuration so one attack never double-hits,
+	                             -- and must be < busyRelease (0.55s) so the next swing is never blocked
+	self.HitboxScanRate = 0.03
+	self.Damage         = 5
+
+	self.KnockbackForce    = 20
+	self.KnockbackDuration = 0.16
+	self.M4KnockbackForce    = 50
+	self.M4KnockbackDuration = 0.35
+
+	-- AttackCooldown controls how quickly combos chain.
+	-- busy is released after this delay so the next M1 from the client is accepted.
+	self.AttackCooldown   = 0.50  -- busy releases at max(AttackCooldown, HitboxDelay+HitboxDuration+0.05)=0.55s
+	self.ComboEndCooldown = 0.65
+	self.idleTimeout      = 1.65
+
+	self.CriticalDamage        = 10
+	self.CriticalPostureDamage = 25
+	self.CriticalCooldown      = 5
+	self.CriticalStunDuration  = 0.40
+	self.criticalBusy          = false
+
+	self.isBlocking = false
+
+	-- Per-instance guard break handler (not shared) so destroying one player
+	-- doesn't break the handler for everyone else.
+	self._guardBreakHandler = GuardBreakModule.new()
+
+	self.postureObj = PostureModule.new(player, {
+		MaxPosture         = 100,
+		RegenRate          = 18,
+		RegenDelay         = 1.2,
+		GuardBreakDuration = 0.85,
+	}, function()
+		self.isBlocking = false
+	end)
+
+	self:RefreshCharacter()
+	return self
+end
+
+function Combat:RefreshCharacter()
+	local character = self.player.Character or self.player.CharacterAdded:Wait()
+	local hrp      = character:FindFirstChild("HumanoidRootPart")
+					or character:WaitForChild("HumanoidRootPart", 5)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+					or character:WaitForChild("Humanoid", 5)
+
+	if humanoid and not humanoid:IsA("Humanoid") then
+		humanoid = nil
+	end
+
+	self.character = character
+	self.hrp       = hrp
+	self.humanoid  = humanoid
+
+	self.combo        = 0
+	self.busy         = false
+	self.criticalBusy = false
+	self.isBlocking   = false
+	self.HitCD        = {}
+
+	self.postureObj:Reset()
+	self.postureObj:SetBlocking(false)
+
+	return character, hrp
+end
+
+function Combat:IsGuardBroken(): boolean
+	return self.postureObj:IsGuardBroken()
+end
+
+function Combat:GetEnemyCombat(allCombats: {}, enemyCharacter: Model)
+	local enemyPlayer = Players:GetPlayerFromCharacter(enemyCharacter)
+	if not enemyPlayer then return nil end
+	return allCombats[enemyPlayer]
+end
+
+function Combat:StartPostureRegen()
+	self.postureObj:StartRegen()
+end
+
+function Combat:StopPostureRegen()
+	self.postureObj:StopRegen()
+end
+
+function Combat:CreateHitbox(attackCharacter: Model, attackRoot: BasePart, hitboxCFrame: CFrame, combo: number, attackPlayer: Player, allCombats: {})
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = {attackCharacter}
+
+	-- `damaged` prevents double-hitting within a single hitbox activation.
+	-- `self.HitCD` is a persistent timestamp table that blocks the same target
+	-- from being hit again until HitCD_Duration seconds have elapsed.
+	local damaged = {}
+
+	local victimHitSoundSent = false
+	local function sendVictimHitSound(victimPlayer: Player, soundCombo: number)
+		if victimHitSoundSent then return end
+		victimHitSoundSent = true
+		HitSoundRemote:FireClient(victimPlayer, soundCombo)
+	end
+
+	local function damagePart(part)
+		local enemyHumanoid, enemyCharacter = getHumanoidFromPart(part)
+		if not enemyHumanoid or not enemyCharacter then return end
+		if enemyCharacter == attackCharacter then return end
+		if enemyHumanoid.Health <= 0 then return end
+		if damaged[enemyHumanoid] then return end
+		if not hitCDExpired(self.HitCD, enemyCharacter, self.HitCD_Duration) then return end
+
+		-- Register this hit before any async work so duplicate scans are blocked.
+		damaged[enemyHumanoid]       = true
+		self.HitCD[enemyCharacter]   = os.clock()
+
+		local enemyPlayer = Players:GetPlayerFromCharacter(enemyCharacter)
+		local enemyCombat = allCombats and self:GetEnemyCombat(allCombats, enemyCharacter)
+
+		local kbForce    = (combo == 4) and self.M4KnockbackForce    or self.KnockbackForce
+		local kbDuration = (combo == 4) and self.M4KnockbackDuration or self.KnockbackDuration
+
+		if enemyCombat and enemyCombat.isBlocking and not enemyCombat:IsGuardBroken() then
+			-- Enemy is blocking: deal posture damage only, no health damage.
+			local wasAlreadyBroken = enemyCombat:IsGuardBroken()
+			local postureDmg = (combo == 4) and 39 or 22
+			enemyCombat.postureObj:ApplyDamage(postureDmg)
+			if not wasAlreadyBroken and enemyCombat:IsGuardBroken() then
+				self._guardBreakHandler:OnBreak(enemyCombat.player, enemyCombat, attackPlayer, self)
+			end
+			if enemyPlayer then sendVictimHitSound(enemyPlayer, combo) end
+			KnockbackModule.Apply(enemyCharacter, attackRoot.CFrame, kbForce, kbDuration)
+			return
+		end
+
+		-- Normal hit: deal health damage.
+		enemyHumanoid:TakeDamage(self.Damage)
+		if enemyPlayer then
+			sendVictimHitSound(enemyPlayer, combo)
+			EnemyHitRemote:FireClient(enemyPlayer)
+		end
+		KnockbackModule.Apply(enemyCharacter, attackRoot.CFrame, kbForce, kbDuration)
+	end
+
+	-- Scan every HitboxScanRate seconds for the full HitboxDuration window.
+	local stopAt = os.clock() + self.HitboxDuration
+	repeat
+		local ok, err = pcall(function()
+			for _, part in ipairs(workspace:GetPartBoundsInBox(hitboxCFrame, HITBOX_SIZE, overlapParams)) do
+				damagePart(part)
+			end
+		end)
+		if not ok then
+			warn("[CombatModule] CreateHitbox scan error:", err)
+		end
+		if os.clock() < stopAt then
+			task.wait(self.HitboxScanRate)
+		end
+	until os.clock() >= stopAt
+end
+
+function Combat:SetBlock(blocking: boolean)
+	blocking = blocking == true
+
+	local character = self.character
+	local humanoid = self.humanoid
+
+	if not character or not character.Parent or not humanoid or humanoid.Health <= 0 then
+		blocking = false
+	end
+
+	if self:IsGuardBroken() then
+		blocking = false
+	end
+
+	if blocking and (self.busy or self.criticalBusy) then
+		return
+	end
+
+	self.isBlocking = blocking
+	self.postureObj:SetBlocking(blocking)
+end
+
+function Combat:CriticalAttack(allCombats: {})
+	if self.criticalBusy then return false end
+	if self.busy then return false end
+	if self.isBlocking then return false end
+	if self:IsGuardBroken() then return false end
+
+	local character = self.character
+	local hrp       = self.hrp
+
+	if not character or not character.Parent then
+		character, hrp = self:RefreshCharacter()
+	end
+	if not character or not hrp then return false end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then return false end
+
+	self.criticalBusy = true
+	self.busy         = true
+
+	local attackCharacter = character
+	local attackRoot      = hrp
+	local combatsSnapshot = allCombats
+	local stunDuration    = self.CriticalStunDuration
+
+	task.delay(self.HitboxDelay, function()
+		if not attackRoot or not attackRoot.Parent then return end
+		local hitboxCFrame = attackRoot.CFrame * CFrame.new(0, 0, -5)
+
+		local overlapParams = OverlapParams.new()
+		overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+		overlapParams.FilterDescendantsInstances = {attackCharacter}
+
+		local damaged = {}
+		local criticalHitSoundSent = false
+
+		local function playCriticalHitSound()
+			if criticalHitSoundSent then return end
+			criticalHitSoundSent = true
+			if self.player.Parent == Players then
+				HitSoundRemote:FireClient(self.player, 4)
+			end
+		end
+
+		local function damagePart(part)
+			local enemyHumanoid, enemyCharacter = getHumanoidFromPart(part)
+			if not enemyHumanoid or not enemyCharacter then return end
+			if enemyCharacter == attackCharacter then return end
+			if enemyHumanoid.Health <= 0 then return end
+			if damaged[enemyHumanoid] then return end
+			if not hitCDExpired(self.HitCD, enemyCharacter, self.HitCD_Duration) then return end
+
+			damaged[enemyHumanoid]     = true
+			self.HitCD[enemyCharacter] = os.clock()
+
+			local enemyPlayer = Players:GetPlayerFromCharacter(enemyCharacter)
+
+			local enemyCombat = combatsSnapshot and self:GetEnemyCombat(combatsSnapshot, enemyCharacter)
+			if enemyCombat and enemyCombat.isBlocking and not enemyCombat:IsGuardBroken() then
+				local wasAlreadyBroken = enemyCombat:IsGuardBroken()
+				enemyCombat.postureObj:ApplyDamage(self.CriticalPostureDamage)
+				playCriticalHitSound()
+				if not wasAlreadyBroken and enemyCombat:IsGuardBroken() then
+					self._guardBreakHandler:OnBreak(enemyCombat.player, enemyCombat, self.player, self)
+				end
+			else
+				enemyHumanoid:TakeDamage(self.CriticalDamage)
+				playCriticalHitSound()
+				-- Apply a movement stun unless the guard-break stun is already active
+				-- (stacking two stun restore closures would permanently zero movement).
+				if not (enemyCombat and enemyCombat:IsGuardBroken()) then
+					local prevSpeed = enemyHumanoid.WalkSpeed
+					local prevJump  = enemyHumanoid.JumpPower
+					if prevSpeed > 0 or prevJump > 0 then
+						enemyHumanoid.WalkSpeed = 0
+						enemyHumanoid.JumpPower = 0
+						task.delay(stunDuration, function()
+							if enemyHumanoid and enemyHumanoid.Parent then
+								enemyHumanoid.WalkSpeed = prevSpeed
+								enemyHumanoid.JumpPower = prevJump
+							end
+						end)
+					end
+				end
+				if enemyPlayer then
+					EnemyHitRemote:FireClient(enemyPlayer)
+				end
+			end
+
+			KnockbackModule.Apply(enemyCharacter, attackRoot.CFrame, self.M4KnockbackForce, self.M4KnockbackDuration)
+		end
+
+		local stopAt = os.clock() + self.HitboxDuration
+		repeat
+			local ok, err = pcall(function()
+				for _, part in ipairs(workspace:GetPartBoundsInBox(hitboxCFrame, HITBOX_SIZE, overlapParams)) do
+					damagePart(part)
+				end
+			end)
+			if not ok then
+				warn("[CombatModule] CriticalAttack scan error:", err)
+			end
+			if os.clock() < stopAt then
+				task.wait(self.HitboxScanRate)
+			end
+		until os.clock() >= stopAt
+	end)
+
+	local busyRelease = self.HitboxDelay + self.HitboxDuration + 0.05
+	task.delay(math.max(self.AttackCooldown, busyRelease), function()
+		self.busy = false
+	end)
+	task.delay(self.CriticalCooldown, function()
+		self.criticalBusy = false
+	end)
+
+	return true
+end
+
+function Combat:Attack(allCombats: {})
+	if self.busy then return nil end
+	if self.isBlocking then return nil end
+	if self:IsGuardBroken() then return nil end
+
+	local character = self.character
+	local hrp       = self.hrp
+
+	-- Re-acquire character reference if it was cleared (e.g. after respawn).
+	if not character or not character.Parent then
+		character, hrp = self:RefreshCharacter()
+	end
+	if not character or not hrp then return nil end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then return nil end
+
+	self.busy = true
+
+	local now = os.clock()  -- use os.clock() consistently (no tick() / os.clock() mix)
+	if now - self.lastAttackTime > self.idleTimeout then
+		self.combo = 0
+	end
+
+	self.combo += 1
+	if self.combo > 4 then
+		self.combo = 1
+	end
+
+	local currentCombo    = self.combo
+	local attackCharacter = character
+	local attackRoot      = hrp
+	local combatsSnapshot = allCombats
+
+	self.lastAttackTime = now
+
+	task.delay(self.HitboxDelay, function()
+		-- Guard: character may have left the world during the delay.
+		if not attackRoot or not attackRoot.Parent then return end
+		local hitboxCFrame = attackRoot.CFrame * CFrame.new(0, 0, -5)
+		self:CreateHitbox(attackCharacter, attackRoot, hitboxCFrame, currentCombo, self.player, combatsSnapshot)
+	end)
+
+	-- busy must stay true until after the hitbox scan window closes.
+	local busyRelease  = self.HitboxDelay + self.HitboxDuration + 0.05
+	local cooldown     = (currentCombo == 4) and self.ComboEndCooldown or self.AttackCooldown
+	local releaseAfter = math.max(cooldown, busyRelease)
+	task.delay(releaseAfter, function()
+		self.busy = false
+		-- Reset combo counter after the M4 finisher.
+		if currentCombo == 4 then
+			self.combo = 0
+		end
+	end)
+
+	return currentCombo
+end
+
+function Combat:Destroy()
+	self.postureObj:Destroy()
+	self._guardBreakHandler:Destroy()
+end
+
+return Combat
